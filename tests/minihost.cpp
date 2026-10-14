@@ -1,0 +1,670 @@
+// A tiny VST3 host for testing Hyperroom the way FL Studio uses it:
+// load the plugin, play a sound into it on an audio thread, open its window
+// inside a host window, use the window like a user would (turn a knob, pick
+// 4D, wire the LFO to SIDES and MORPH, switch the playlist on), then shut it all down.
+// Windows only; built with mingw and run under Wine:
+//   x86_64-w64-mingw32-g++ -std=c++17 -O1 -I../crt-scope-vst/dpf/distrho/src tests/minihost.cpp -o minihost.exe -static -lgdi32 -lole32
+//   wine minihost.exe 'C:\path\Hyperroom.vst3\Contents\x86_64-win\Hyperroom.vst3'
+// Set HYPERROOM_DUMP=C:\path\shot to save the window 3 s, 8 s and 14 s after it opens.
+// Set HYPERROOM_TOUR=1 too (and HYPERROOM_SHOTS=4,9,14,19,24,28) for the README screenshots:
+// a tour of presets and views instead of the checks.
+#include <windows.h>
+#include <ole2.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "travesty/audio_processor.h"
+#include "travesty/base.h"
+#include "travesty/bstream.h"
+#include "travesty/component.h"
+#include "travesty/edit_controller.h"
+#include "travesty/events.h"
+#include "travesty/factory.h"
+#include "travesty/host.h"
+#include "travesty/message.h"
+#include "travesty/view.h"
+
+#define CHECK(cond, msg) do { if (!(cond)) { std::printf("FAIL: %s\n", msg); std::fflush(stdout); return 1; } } while (0)
+
+static std::atomic<int> gEdits{0};
+static std::mutex gEditLock;
+static std::vector<std::pair<v3_param_id, double>> gPendingEdits;
+static std::atomic<int> gLastParam{-1};
+static std::atomic<double> gLastValue{-1};
+static std::map<int, double> gValues;  // every parameter's last value from the window (under gEditLock)
+
+// ---- minimal COM-style objects the plugin expects from a host ------------------------
+
+template <class VT>
+struct Obj {
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+};
+
+static uint32_t V3_API addRef(void* self) { return ++static_cast<Obj<void>*>(self)->refs; }
+static uint32_t V3_API noRelease(void*) { return 1; }  // host objects live for the whole test
+
+// attribute list: a bag of named values
+struct AttrList {
+    struct VT { v3_funknown u; v3_attribute_list a; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    std::map<std::string, int64_t> ints;
+    std::map<std::string, double> floats;
+    std::map<std::string, std::vector<int16_t>> strings;
+    std::map<std::string, std::vector<uint8_t>> blobs;
+    static AttrList* me(void* s) { return static_cast<AttrList*>(s); }
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_attribute_list_iid)) {
+            *obj = self; addRef(self); return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static uint32_t V3_API unref(void* self)
+    {
+        const uint32_t r = --me(self)->refs;
+        if (r == 0) delete me(self);
+        return r;
+    }
+    static v3_result V3_API setInt(void* s, const char* id, int64_t v) { me(s)->ints[id] = v; return V3_OK; }
+    static v3_result V3_API getInt(void* s, const char* id, int64_t* v)
+    {
+        auto it = me(s)->ints.find(id); if (it == me(s)->ints.end()) return V3_INVALID_ARG; *v = it->second; return V3_OK;
+    }
+    static v3_result V3_API setFloat(void* s, const char* id, double v) { me(s)->floats[id] = v; return V3_OK; }
+    static v3_result V3_API getFloat(void* s, const char* id, double* v)
+    {
+        auto it = me(s)->floats.find(id); if (it == me(s)->floats.end()) return V3_INVALID_ARG; *v = it->second; return V3_OK;
+    }
+    static v3_result V3_API setString(void* s, const char* id, const int16_t* str)
+    {
+        std::vector<int16_t> v; while (*str) v.push_back(*str++); v.push_back(0); me(s)->strings[id] = v; return V3_OK;
+    }
+    static v3_result V3_API getString(void* s, const char* id, int16_t* out, uint32_t size)
+    {
+        auto it = me(s)->strings.find(id); if (it == me(s)->strings.end() || size == 0) return V3_INVALID_ARG;
+        const uint32_t n = std::min<uint32_t>(size / sizeof(int16_t), (uint32_t)it->second.size());
+        std::memcpy(out, it->second.data(), n * sizeof(int16_t)); out[n - 1] = 0; return V3_OK;
+    }
+    static v3_result V3_API setBinary(void* s, const char* id, const void* data, uint32_t size)
+    {
+        me(s)->blobs[id].assign((const uint8_t*)data, (const uint8_t*)data + size); return V3_OK;
+    }
+    static v3_result V3_API getBinary(void* s, const char* id, const void** data, uint32_t* size)
+    {
+        auto it = me(s)->blobs.find(id); if (it == me(s)->blobs.end()) return V3_INVALID_ARG;
+        *data = it->second.data(); *size = (uint32_t)it->second.size(); return V3_OK;
+    }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, unref}, {setInt, getInt, setFloat, getFloat, setString, getString, setBinary, getBinary}};
+        return &vt;
+    }
+    AttrList() : vtbl(table()) {}
+};
+
+struct Message {
+    struct VT { v3_funknown u; v3_message m; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    std::string id;
+    AttrList* attrs = new AttrList();
+    static Message* me(void* s) { return static_cast<Message*>(s); }
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_message_iid)) {
+            *obj = self; addRef(self); return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static uint32_t V3_API unref(void* self)
+    {
+        const uint32_t r = --me(self)->refs;
+        if (r == 0) { AttrList::unref(me(self)->attrs); delete me(self); }
+        return r;
+    }
+    static const char* V3_API getId(void* s) { return me(s)->id.c_str(); }
+    static void V3_API setId(void* s, const char* id) { me(s)->id = id ? id : ""; }
+    static v3_attribute_list** V3_API getAttrs(void* s) { return (v3_attribute_list**)me(s)->attrs; }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, unref}, {getId, setId, getAttrs}};
+        return &vt;
+    }
+    Message() : vtbl(table()) {}
+};
+
+struct HostApp {
+    struct VT { v3_funknown u; v3_host_application h; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_host_application_iid)) {
+            *obj = self; return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static v3_result V3_API getName(void*, v3_str_128 name)
+    {
+        const char* n = "CRT minihost"; int i = 0; for (; n[i]; ++i) name[i] = n[i]; name[i] = 0; return V3_OK;
+    }
+    static v3_result V3_API createInstance(void*, v3_tuid cid, v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(cid, v3_message_iid) && v3_tuid_match(iid, v3_message_iid)) {
+            *obj = new Message(); return V3_OK;
+        }
+        if (v3_tuid_match(cid, v3_attribute_list_iid) && v3_tuid_match(iid, v3_attribute_list_iid)) {
+            *obj = new AttrList(); return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, noRelease}, {getName, createInstance}};
+        return &vt;
+    }
+    HostApp() : vtbl(table()) {}
+};
+
+// receives "the user changed a knob in the plugin window" (FL records automation from these)
+struct Handler {
+    struct VT { v3_funknown u; v3_component_handler h; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_component_handler_iid)) {
+            *obj = self; return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static v3_result V3_API begin(void*, v3_param_id) { return V3_OK; }
+    static v3_result V3_API perform(void*, v3_param_id id, double v)
+    {
+        ++gEdits; gLastParam = (int)id; gLastValue = v;
+        std::lock_guard<std::mutex> g(gEditLock);
+        gValues[(int)id] = v;
+        gPendingEdits.push_back({id, v});
+        return V3_OK;
+    }
+    static v3_result V3_API end(void*, v3_param_id) { return V3_OK; }
+    static v3_result V3_API restart(void*, int32_t) { return V3_OK; }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, noRelease}, {begin, perform, end, restart}};
+        return &vt;
+    }
+    Handler() : vtbl(table()) {}
+};
+
+struct Frame {
+    struct VT { v3_funknown u; v3_plugin_frame f; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_plugin_frame_iid)) {
+            *obj = self; return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static v3_result V3_API resize(void*, v3_plugin_view**, v3_view_rect*) { return V3_OK; }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, noRelease}, {resize}};
+        return &vt;
+    }
+    Frame() : vtbl(table()) {}
+};
+
+// parameter changes handed to process(): one value per parameter, like a host
+// passing on what the user just did in the plugin window
+struct ParamQueue {
+    struct VT { v3_funknown u; v3_param_value_queue q; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    v3_param_id id = 0;
+    double value = 0;
+    static ParamQueue* me(void* s) { return static_cast<ParamQueue*>(s); }
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_param_value_queue_iid)) {
+            *obj = self; return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static v3_param_id V3_API getId(void* s) { return me(s)->id; }
+    static int32_t V3_API count(void*) { return 1; }
+    static v3_result V3_API getPoint(void* s, int32_t idx, int32_t* offset, double* v)
+    {
+        if (idx != 0) return V3_INVALID_ARG;
+        *offset = 0; *v = me(s)->value; return V3_OK;
+    }
+    static v3_result V3_API addPoint(void*, int32_t, double, int32_t*) { return V3_NOT_IMPLEMENTED; }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, noRelease}, {getId, count, getPoint, addPoint}};
+        return &vt;
+    }
+    ParamQueue() : vtbl(table()) {}
+};
+
+struct ParamChanges {
+    struct VT { v3_funknown u; v3_param_changes c; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    std::vector<ParamQueue*> queues;
+    static ParamChanges* me(void* s) { return static_cast<ParamChanges*>(s); }
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_param_changes_iid)) {
+            *obj = self; return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static int32_t V3_API count(void* s) { return (int32_t)me(s)->queues.size(); }
+    static v3_param_value_queue** V3_API get(void* s, int32_t idx)
+    {
+        return idx >= 0 && idx < (int32_t)me(s)->queues.size() ? (v3_param_value_queue**)me(s)->queues[idx] : nullptr;
+    }
+    static v3_param_value_queue** V3_API add(void*, const v3_param_id*, int32_t*) { return nullptr; }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, noRelease}, {count, get, add}};
+        return &vt;
+    }
+    ParamChanges() : vtbl(table()) {}
+};
+
+// in-memory stream, for saving the plugin's state
+struct Stream {
+    struct VT { v3_funknown u; v3_bstream s; };
+    const VT* vtbl;
+    std::atomic<uint32_t> refs{1};
+    std::vector<uint8_t> data;
+    int64_t pos = 0;
+    static Stream* me(void* s) { return static_cast<Stream*>(s); }
+    static v3_result V3_API qi(void* self, const v3_tuid iid, void** obj)
+    {
+        if (v3_tuid_match(iid, v3_funknown_iid) || v3_tuid_match(iid, v3_bstream_iid)) {
+            *obj = self; addRef(self); return V3_OK;
+        }
+        *obj = nullptr; return V3_NO_INTERFACE;
+    }
+    static v3_result V3_API read(void* s, void* buf, int32_t n, int32_t* got)
+    {
+        const int32_t k = (int32_t)std::max<int64_t>(0, std::min<int64_t>(n, (int64_t)me(s)->data.size() - me(s)->pos));
+        std::memcpy(buf, me(s)->data.data() + me(s)->pos, k); me(s)->pos += k;
+        if (got) *got = k;
+        return V3_OK;
+    }
+    static v3_result V3_API write(void* s, void* buf, int32_t n, int32_t* put)
+    {
+        auto& d = me(s)->data;
+        if ((int64_t)d.size() < me(s)->pos + n) d.resize(me(s)->pos + n);
+        std::memcpy(d.data() + me(s)->pos, buf, n); me(s)->pos += n;
+        if (put) *put = n;
+        return V3_OK;
+    }
+    static v3_result V3_API seek(void* s, int64_t p, int32_t mode, int64_t* res)
+    {
+        me(s)->pos = mode == V3_SEEK_SET ? p : mode == V3_SEEK_CUR ? me(s)->pos + p : (int64_t)me(s)->data.size() + p;
+        if (res) *res = me(s)->pos;
+        return V3_OK;
+    }
+    static v3_result V3_API tell(void* s, int64_t* p) { *p = me(s)->pos; return V3_OK; }
+    static const VT* table()
+    {
+        static const VT vt = {{qi, addRef, noRelease}, {read, write, seek, tell}};
+        return &vt;
+    }
+    Stream() : vtbl(table()) {}
+};
+
+// ---- a file being dragged, as Explorer offers it (CF_HDROP)
+static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+static void pump(double seconds)
+{
+    const double end = now() + seconds;
+    while (now() < end) {
+        MSG msg;
+        while (now() < end && PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        Sleep(5);
+    }
+}
+
+// screenshot of a window's client area, as a BMP (to check what the plugin drew, buttons included)
+static void saveWindow(HWND w, const char* path)
+{
+    RECT rc;
+    GetClientRect(w, &rc);
+    const int W = rc.right, H = rc.bottom;
+    HDC src = GetDC(w), mem = CreateCompatibleDC(src);
+    HBITMAP bmp = CreateCompatibleBitmap(src, W, H);
+    SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, W, H, src, 0, 0, SRCCOPY);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 24; bi.bmiHeader.biCompression = BI_RGB;
+    const int stride = (W * 3 + 3) & ~3;
+    std::vector<uint8_t> px(stride * H);
+    GetDIBits(mem, bmp, 0, H, px.data(), &bi, DIB_RGB_COLORS);
+    BITMAPFILEHEADER fh = {};
+    fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(bi.bmiHeader); fh.bfSize = fh.bfOffBits + (DWORD)px.size();
+    if (FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(&fh, sizeof(fh), 1, f); std::fwrite(&bi.bmiHeader, sizeof(bi.bmiHeader), 1, f);
+        std::fwrite(px.data(), 1, px.size(), f); std::fclose(f);
+    }
+    DeleteObject(bmp); DeleteDC(mem); ReleaseDC(w, src);
+}
+
+static BOOL CALLBACK findChild(HWND h, LPARAM out)
+{
+    *(HWND*)out = h;
+    return FALSE;
+}
+
+static std::atomic<float> gPeak{0};
+
+static float peakSince(double seconds)
+{
+    gPeak = 0;
+    pump(seconds);
+    return gPeak.load();
+}
+
+// press, move in steps, let go (client coordinates of the plugin window)
+static void drag(HWND child, int x0, int y0, int x1, int y1)
+{
+    PostMessageA(child, WM_MOUSEMOVE, 0, MAKELPARAM(x0, y0));
+    PostMessageA(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x0, y0));
+    pump(0.05);
+    for (int i = 1; i <= 10; ++i) {
+        PostMessageA(child, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(x0 + (x1 - x0) * i / 10, y0 + (y1 - y0) * i / 10));
+        pump(0.05);
+    }
+    PostMessageA(child, WM_LBUTTONUP, 0, MAKELPARAM(x1, y1));
+    pump(0.3);
+}
+
+static void click(HWND child, int x, int y)
+{
+    PostMessageA(child, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+    PostMessageA(child, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+    pump(0.3);
+}
+
+
+// the sound played in: a plucked chord every half second, so the room has something to ring
+static std::atomic<bool> gInput{true};
+static void input(float* L, float* R, int n, double t0)
+{
+    static const double hz[3] = {220, 277.18, 329.63};
+    for (int i = 0; i < n; ++i) {
+        const double t = t0 + i / 48000.0, since = std::fmod(t, 0.5);
+        double v = 0;
+        for (double h : hz) v += std::sin(2 * M_PI * h * t) + 0.3 * std::sin(4 * M_PI * h * t);
+        L[i] = R[i] = gInput ? (float)(0.15 * v * std::exp(-since * 6)) : 0.0f;
+    }
+}
+
+int main(int argc, char** argv)
+{
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    CHECK(argc > 1, "usage: minihost path\\to\\plugin.vst3");
+    HMODULE lib = LoadLibraryA(argv[1]);
+    CHECK(lib, "LoadLibrary");
+    if (auto init = (bool (*)())GetProcAddress(lib, "InitDll")) init();
+    auto getFactory = (v3_plugin_factory** (*)())GetProcAddress(lib, "GetPluginFactory");
+    CHECK(getFactory, "GetPluginFactory export");
+    v3_plugin_factory** factory = getFactory();
+    CHECK(factory, "factory");
+
+    static HostApp host;
+    v3_tuid componentCid = {};
+    bool found = false;
+    const int32_t nClasses = v3_cpp_obj(factory)->num_classes(factory);
+    for (int32_t i = 0; i < nClasses; ++i) {
+        v3_class_info info;
+        v3_cpp_obj(factory)->get_class_info(factory, i, &info);
+        std::printf("class %d: %s (%s)\n", i, info.name, info.category);
+        if (!std::strcmp(info.category, "Audio Module Class")) { std::memcpy(componentCid, info.class_id, 16); found = true; }
+    }
+    CHECK(found, "audio module class");
+
+    v3_component** comp = nullptr;
+    CHECK(v3_cpp_obj(factory)->create_instance(factory, componentCid, v3_component_iid, (void**)&comp) == V3_OK && comp, "create component");
+    CHECK(v3_cpp_obj_initialize(comp, (v3_funknown**)&host) == V3_OK, "component initialize");
+    const int evIn = v3_cpp_obj(comp)->get_bus_count(comp, V3_EVENT, V3_INPUT);
+    const int auIn = v3_cpp_obj(comp)->get_bus_count(comp, V3_AUDIO, V3_INPUT);
+    const int auOut = v3_cpp_obj(comp)->get_bus_count(comp, V3_AUDIO, V3_OUTPUT);
+    std::printf("event inputs: %d, audio inputs: %d, audio outputs: %d\n", evIn, auIn, auOut);
+    CHECK(auIn == 1 && auOut == 1, "a stereo effect: audio in and out");
+
+    v3_edit_controller** ctrl = nullptr;
+    bool separate = false;
+    if (v3_cpp_obj_query_interface(comp, v3_edit_controller_iid, &ctrl) != V3_OK || !ctrl) {
+        v3_tuid ctrlCid;
+        CHECK(v3_cpp_obj(comp)->get_controller_class_id(comp, ctrlCid) == V3_OK, "controller class id");
+        CHECK(v3_cpp_obj(factory)->create_instance(factory, ctrlCid, v3_edit_controller_iid, (void**)&ctrl) == V3_OK && ctrl, "create controller");
+        CHECK(v3_cpp_obj_initialize(ctrl, (v3_funknown**)&host) == V3_OK, "controller initialize");
+        separate = true;
+        v3_connection_point **a = nullptr, **b = nullptr;
+        if (v3_cpp_obj_query_interface(comp, v3_connection_point_iid, &a) == V3_OK &&
+            v3_cpp_obj_query_interface(ctrl, v3_connection_point_iid, &b) == V3_OK) {
+            v3_cpp_obj(a)->connect(a, b);
+            v3_cpp_obj(b)->connect(b, a);
+        }
+    }
+    static Handler handler;
+    v3_cpp_obj(ctrl)->set_component_handler(ctrl, (v3_component_handler**)&handler);
+    const int nParams = v3_cpp_obj(ctrl)->get_parameter_count(ctrl);
+    const int base = nParams - 39;  // any parameters DPF adds come before the plugin's own
+    std::printf("parameters: %d (plugin's own from %d)\n", nParams, base);
+    // the plugin's own numbers (Params.hpp)
+    const int pMode = base + 0, pPlaylist = base + 2, pSize = base + 13, pLinkSides = base + 28, pLinkMorph = base + 29, pListenX = base + 21;
+
+    v3_audio_processor** proc = nullptr;
+    CHECK(v3_cpp_obj_query_interface(comp, v3_audio_processor_iid, &proc) == V3_OK && proc, "audio processor");
+    v3_process_setup setup = {0 /*realtime*/, 0 /*32-bit*/, 512, 48000.0};
+    CHECK(v3_cpp_obj(proc)->setup_processing(proc, &setup) == V3_OK, "setup_processing");
+    CHECK(v3_cpp_obj(comp)->set_active(comp, true) == V3_OK, "set_active");
+    v3_cpp_obj(proc)->set_processing(proc, true);
+
+    // ---- audio thread: 512-frame blocks in real time, knob moves passed in each block
+    std::atomic<bool> running{true};
+    std::atomic<int> blocks{0};
+    std::atomic<bool> audioOk{true};
+    std::thread audio([&] {
+        std::vector<float> inL(512), inR(512), outL(512), outR(512);
+        float* ins[2] = {inL.data(), inR.data()};
+        float* outs[2] = {outL.data(), outR.data()};
+        v3_audio_bus_buffers in = {}, out = {};
+        in.num_channels = 2; in.channel_buffers_32 = ins;
+        out.num_channels = 2; out.channel_buffers_32 = outs;
+        const double start = now();
+        while (running) {
+            ParamChanges changes;
+            std::vector<std::unique_ptr<ParamQueue>> queues;
+            {
+                std::lock_guard<std::mutex> g(gEditLock);
+                for (const auto& e : gPendingEdits) {
+                    queues.emplace_back(new ParamQueue());
+                    queues.back()->id = e.first;
+                    queues.back()->value = e.second;
+                    changes.queues.push_back(queues.back().get());
+                }
+                gPendingEdits.clear();
+            }
+            input(inL.data(), inR.data(), 512, blocks * 512 / 48000.0);
+            v3_process_data d = {};
+            d.input_params = (v3_param_changes**)&changes;
+            ParamChanges outChanges;
+            d.output_params = (v3_param_changes**)&outChanges;
+            d.process_mode = 0; d.symbolic_sample_size = 0; d.nframes = 512;
+            d.num_input_buses = 1; d.num_output_buses = 1; d.inputs = &in; d.outputs = &out;
+            if (v3_cpp_obj(proc)->process(proc, &d) != V3_OK) audioOk = false;
+            float pk = gPeak.load();
+            for (int i = 0; i < 512; ++i) {
+                if (!std::isfinite(outL[i]) || !std::isfinite(outR[i]) || std::fabs(outL[i]) > 1 || std::fabs(outR[i]) > 1)
+                    audioOk = false;
+                pk = std::max(pk, std::max(std::fabs(outL[i]), std::fabs(outR[i])));
+            }
+            gPeak = pk;
+            ++blocks;
+            const double wait = start + blocks * 512 / 48000.0 - now();
+            if (wait > 0) Sleep((DWORD)(wait * 1000));
+        }
+    });
+
+    // ---- open the plugin window inside a host window
+    v3_plugin_view** view = v3_cpp_obj(ctrl)->create_view(ctrl, "editor");
+    CHECK(view, "create_view");
+    CHECK(v3_cpp_obj(view)->is_platform_type_supported(view, "HWND") == V3_OK, "HWND supported");
+    v3_view_rect r = {};
+    v3_cpp_obj(view)->get_size(view, &r);
+    std::printf("editor size %dx%d\n", r.right - r.left, r.bottom - r.top);
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(nullptr); wc.lpszClassName = "minihost";
+    RegisterClassA(&wc);
+    RECT wr = {0, 0, r.right - r.left, r.bottom - r.top};
+    AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+    HWND win = CreateWindowA("minihost", "Hyperroom test host", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                             CW_USEDEFAULT, CW_USEDEFAULT, wr.right - wr.left, wr.bottom - wr.top,
+                             nullptr, nullptr, wc.hInstance, nullptr);
+    CHECK(win, "host window");
+    static Frame frame;
+    v3_cpp_obj(view)->set_frame(view, (v3_plugin_frame**)&frame);
+    CHECK(v3_cpp_obj(view)->attached(view, win, "HWND") == V3_OK, "attached");
+    HWND child = nullptr;
+    EnumChildWindows(win, findChild, (LPARAM)&child);
+    CHECK(child, "plugin child window");
+    RECT cr;
+    GetClientRect(child, &cr);
+    const double sc = cr.right / 1072.0;  // the window is 1072 wide: the logo strip (72), then the layout
+    auto X = [&](double x) { return (int)std::lround((x + 72) * sc); };  // right of the logo strip
+    auto Y = [&](double y) { return (int)std::lround(y * sc); };
+    std::printf("window open (scale %.2f)\n", sc);
+
+    if (std::getenv("HYPERROOM_TOUR")) {
+        // pick preset i from the list in the top bar, then wait
+        auto preset = [&](int i, double wait) {
+            click(child, X(716), Y(22));
+            click(child, X(716), Y(43 + 18 * i));
+            pump(wait);
+        };
+        pump(0.3);
+        preset(7, 4.6);   // HYPERCUBE DRIFT (ROOM)          -> 4 s
+        preset(5, 4.4);   // HALLWAY CLAP (STARS)            -> 9 s
+        preset(8, 4.4);   // 24-CELL CLOUD (FIELD)           -> 14 s
+        preset(2, 4.4);   // BRASS DRUM (ROOM, a plate)      -> 19 s
+        preset(9, 4.4);   // DIMENSION SHIFT (playlist)      -> 24 s
+        click(child, X(716), Y(22));  // the preset list, open -> 28 s
+        pump(4.0);
+        std::printf("tour done\n");
+        std::fflush(stdout);
+        ExitProcess(0);
+    }
+
+    // 2D PLATE first (the first snapshot shows it)
+    click(child, X(680), Y(82));
+    auto valueOf = [](int p) { std::lock_guard<std::mutex> g(gEditLock); return gValues.count(p) ? gValues[p] : -1.0; };
+    const bool plate = valueOf(pMode) == 0 && std::fabs(valueOf(pMode + 1) - 0.125) < 0.01;  // and SIDES on SQUARE
+    std::printf("2D PLATE picked: %s\n", plate ? "yes" : "NO");
+    const float sound = peakSince(2.2);
+    std::printf("sound out with the chord going in: %.3f\n", sound);
+
+    // turn SIZE up (ROOM panel, first knob)
+    const double sizeDefault = (14.0 - 2) / (60 - 2);  // hosts see it 0..1 straight across the range
+    drag(child, X(644), Y(380), X(644), Y(300));  // the first ROOM fader, from around its cap upward
+    const bool sizeUp = gLastParam == pSize && gLastValue > sizeDefault + 0.1;
+    std::printf("SIZE dragged up: %s (%.3f)\n", sizeUp ? "yes" : "NO", gLastValue.load());
+
+    // 4D ROOM
+    click(child, X(924), Y(82));
+    const bool fourD = valueOf(pMode) > 0.9 && std::fabs(valueOf(pMode + 1) - 1.0 / 3) < 0.01;  // and SIDES on TESSERACT
+    std::printf("4D ROOM picked: %s\n", fourD ? "yes" : "NO");
+
+    // wire the LFO to SIDES: drag its plug onto the knob
+    drag(child, X(956), Y(568), X(645), Y(179));
+    const bool wired = gLastParam == pLinkSides && gLastValue > 0.5;
+    std::printf("LFO wired to SIDES: %s (param %d = %.3f)\n", wired ? "yes" : "NO", gLastParam.load(), gLastValue.load());
+    pump(4.0);
+
+    // PLAYLIST on, and the LFO onto MORPH too
+    click(child, X(850), Y(189));
+    const bool listOn = gLastParam == pPlaylist && gLastValue > 0.5;
+    drag(child, X(956), Y(568), X(691), Y(179));
+    const bool wired2 = gLastParam == pLinkMorph && gLastValue > 0.5;
+    std::printf("PLAYLIST on: %s, LFO wired to MORPH: %s\n", listOn ? "yes" : "NO", wired2 ? "yes" : "NO");
+    // move where you listen from: drag the floor ring to the right
+    drag(child, X(305), Y(511), X(420), Y(511));
+    const bool moved = valueOf(pListenX) > 0.75;  // hosts see -1..1 as 0..1
+    std::printf("listener ring dragged right: %s (%.3f)\n", moved ? "yes" : "NO", valueOf(pListenX));
+    // presets: the host starts on INIT ROOM, so > in the logo bar loads STEEL PLATE (2D, square)
+    click(child, X(818), Y(22));
+    const bool preset = valueOf(base + 0) == 0 && std::fabs(valueOf(base + 19) - (0.15 - 0) / 2) < 0.02;
+    std::printf("preset STEEL PLATE loaded from the window: %s (spin %.3f)\n", preset ? "yes" : "NO", valueOf(base + 19));
+    // STARS view (the third snapshot shows it)
+    click(child, X(10 + 590 - 3 * 58 - 6 + 58 + 27), Y(50 + 8 + 9));
+    const bool stars = std::fabs(valueOf(base + 23) - 0.5) < 0.01;
+    std::printf("STARS view picked: %s\n", stars ? "yes" : "NO");
+    pump(4.0);
+
+    gInput = false;
+    const float ring = peakSince(0.5);
+    std::printf("after the input stops, the room still rings: %.3f\n", ring);
+
+    // ---- close the window, stop audio, unload
+    v3_cpp_obj(view)->removed(view);
+    v3_cpp_obj_unref(view);
+    DestroyWindow(win);
+    running = false;
+    audio.join();
+    std::printf("audio blocks processed: %d, sound %s\n", blocks.load(), audioOk ? "clean (finite, never over 1)" : "BAD");
+    v3_cpp_obj(proc)->set_processing(proc, false);
+    v3_cpp_obj(comp)->set_active(comp, false);
+    v3_cpp_obj_unref(proc);
+    if (separate) {
+        v3_cpp_obj_terminate(ctrl);
+        v3_cpp_obj_unref(ctrl);
+    } else {
+        v3_cpp_obj_unref(ctrl);
+    }
+    v3_cpp_obj_terminate(comp);
+    v3_cpp_obj_unref(comp);
+    v3_cpp_obj_unref(factory);
+    if (auto exitDll = (bool (*)())GetProcAddress(lib, "ExitDll")) exitDll();
+    FreeLibrary(lib);
+    CHECK(audioOk, "sound clean");
+    CHECK(sound > 0.05f, "sound comes out");
+    CHECK(sizeUp, "dragging SIZE up should raise it");
+    CHECK(plate && fourD, "2D PLATE and 4D ROOM should switch the mode");
+    CHECK(wired && wired2, "dropping the LFO plug on a knob should wire it");
+    CHECK(listOn, "PLAYLIST should switch on");
+    CHECK(moved, "dragging the floor ring should move the listener");
+    CHECK(stars, "the view picker should pick STARS");
+    CHECK(preset, "the preset arrows should load presets");
+    CHECK(ring > 0.005f, "the tail keeps ringing after the input stops");
+    std::printf("ALL OK\n");
+    return 0;
+}
